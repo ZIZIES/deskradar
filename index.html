@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desk radar</title>
+<style>
+  :root { --phosphor: #b4ec5a; --paint: #a9a695; }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    height: 100dvh; overflow: hidden; background: #0d0e0c; color: var(--paint);
+    font: 13px/1.5 ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  }
+  canvas { position: fixed; inset: 0; margin: auto; }
+  .corner { position: fixed; padding: 16px; }
+  #status { left: 0; top: 0; pointer-events: none; }
+  #credit { left: 0; bottom: 0; }
+  #credit a { color: inherit; }
+  #details { right: 0; top: 0; width: 250px; color: var(--phosphor); pointer-events: none; }
+  #details h2 { font-size: 22px; line-height: 1.3; font-weight: normal; }
+  #details dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; margin-top: 6px; }
+  #details dt { color: var(--paint); }
+  #nosignal {
+    position: fixed; left: 50%; top: 66%; transform: translate(-50%, -50%);
+    padding: 4px 14px; background: #0a0f07; color: #ff6a3d; border: 1px solid;
+    font-size: 22px; letter-spacing: 3px; white-space: nowrap; pointer-events: none;
+    animation: blink 1.2s steps(2, jump-none) infinite;
+  }
+  @keyframes blink { to { opacity: 0.25; } }
+  @media (prefers-reduced-motion: reduce) { #nosignal { animation: none; } }
+</style>
+</head>
+<body>
+<canvas id="scope"></canvas>
+<div id="status" class="corner"></div>
+<div id="credit" class="corner">data: <a href="https://adsb.fi/">adsb.fi</a></div>
+<div id="details" class="corner" hidden>
+  <h2 id="d-callsign"></h2>
+  <dl>
+    <dt>type</dt><dd id="d-type"></dd>
+    <dt>altitude</dt><dd id="d-alt"></dd>
+    <dt>speed</dt><dd id="d-speed"></dd>
+    <dt>heading</dt><dd id="d-heading"></dd>
+    <dt>vert rate</dt><dd id="d-vrate"></dd>
+  </dl>
+</div>
+<div id="nosignal" hidden>NO SIGNAL</div>
+
+<script>
+"use strict";
+
+const SWEEP_MS = 5000;      // one turn, about what an airport radar does
+const POLL_MS = 5000;
+const MIN_RANGE = 5;        // nm
+const MAX_RANGE = 100;
+const TRAIL_POINTS = 180;   // one per turn, so 15 minutes
+const PICK_PX = 24;
+const CHAR_W = 7.3;         // of FONT
+const LABEL_H = 26;
+const FONT = '12px ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace';
+
+// P7, the phosphor in real radar tubes: a blue-white flash where the beam
+// lands, then a slow yellow-green afterglow.
+const FLASH = "215,240,255";
+const GLOW = "180,236,90";
+const FLASH_MS = 220;
+const GLOW_MS = 2800;
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("scope");
+const ctx = canvas.getContext("2d", { alpha: false });
+const face = document.createElement("canvas");    // everything under the beam
+const glass = document.createElement("canvas");   // scanlines and shading over it
+
+// hex -> { latest, shown, hitAt, trail, label }
+// latest: newest data. shown: what the beam last painted. The scope only draws shown.
+const blips = new Map();
+let range = 50;
+let selected = null;
+let size, cx, cy, radius, dpr;   // the canvas is a square, size css px wide
+let lastFrame = performance.now();
+
+const mod360 = (deg) => ((deg % 360) + 360) % 360;
+const rad = (bearing) => (bearing - 90) * Math.PI / 180;   // 0 = north, clockwise
+
+function toScreen(p) {
+  const r = p.dist / range * radius;
+  return [cx + r * Math.cos(rad(p.bearing)), cy + r * Math.sin(rad(p.bearing))];
+}
+
+// ---------------------------------------------------------------- layers ---
+
+function sizeLayer(layer) {
+  layer.width = canvas.width;
+  layer.height = canvas.height;
+  const g = layer.getContext("2d");
+  g.scale(dpr, dpr);
+  return g;
+}
+
+function circle(g, r) {
+  g.beginPath();
+  g.arc(cx, cy, r, 0, 2 * Math.PI);
+}
+
+function drawFace() {
+  const g = sizeLayer(face);
+  g.fillStyle = "#0d0e0c";
+  g.fillRect(0, 0, size, size);
+
+  // housing with the bearing scale painted on it
+  circle(g, radius + 38);
+  g.fillStyle = "#1a1b18";
+  g.fill();
+  g.strokeStyle = "#2c2d28";
+  g.stroke();
+  g.strokeStyle = g.fillStyle = "#a9a695";
+  g.font = FONT;
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  for (let b = 0; b < 360; b += 5) {
+    const c = Math.cos(rad(b)), s = Math.sin(rad(b));
+    const len = b % 30 === 0 ? 11 : b % 10 === 0 ? 8 : 4;
+    g.beginPath();
+    g.moveTo(cx + (radius + 4) * c, cy + (radius + 4) * s);
+    g.lineTo(cx + (radius + 4 + len) * c, cy + (radius + 4 + len) * s);
+    g.stroke();
+    if (b % 30 === 0) {
+      g.fillText(String(b).padStart(3, "0"), cx + (radius + 26) * c, cy + (radius + 26) * s);
+    }
+  }
+
+  // tube
+  const tube = g.createRadialGradient(cx, cy, 0, cx, cy, radius);
+  tube.addColorStop(0, "#0e1a08");
+  tube.addColorStop(1, "#060b04");
+  circle(g, radius);
+  g.fillStyle = tube;
+  g.fill();
+
+  // range rings and cross lines
+  g.shadowColor = `rgb(${GLOW})`;
+  g.shadowBlur = 5 * dpr;
+  g.strokeStyle = `rgba(${GLOW},0.2)`;
+  g.fillStyle = `rgba(${GLOW},0.55)`;
+  g.textAlign = "left";
+  const step = [1, 2, 5, 10, 20].find((s) => range / s <= 5);
+  for (let nm = step; nm < range; nm += step) {
+    const r = nm / range * radius;
+    circle(g, r);
+    g.stroke();
+    g.fillText(nm, cx + 4, cy - r + 9);
+  }
+  g.beginPath();
+  g.moveTo(cx - radius, cy); g.lineTo(cx + radius, cy);
+  g.moveTo(cx, cy - radius); g.lineTo(cx, cy + radius);
+  g.stroke();
+}
+
+function drawGlass() {
+  const g = sizeLayer(glass);
+  circle(g, radius);
+  g.clip();
+  g.fillStyle = "rgba(0,0,0,0.22)";
+  for (let y = 0; y < size; y += 3) g.fillRect(0, y, size, 1);
+  const shade = g.createRadialGradient(cx, cy, radius * 0.7, cx, cy, radius);
+  shade.addColorStop(0, "rgba(0,0,0,0)");
+  shade.addColorStop(1, "rgba(0,0,0,0.5)");
+  g.fillStyle = shade;
+  g.fillRect(0, 0, size, size);
+}
+
+// A radar echo is wide across the beam and thin along it.
+function makeEcho(color) {
+  const sprite = document.createElement("canvas");
+  sprite.width = 96;
+  sprite.height = 48;
+  const g = sprite.getContext("2d");
+  g.scale(1, 0.5);
+  const glow = g.createRadialGradient(48, 48, 0, 48, 48, 48);
+  glow.addColorStop(0, `rgba(${color},1)`);
+  glow.addColorStop(0.25, `rgba(${color},0.85)`);
+  glow.addColorStop(0.45, `rgba(${color},0.22)`);
+  glow.addColorStop(1, `rgba(${color},0)`);
+  g.fillStyle = glow;
+  g.fillRect(0, 0, 96, 96);
+  return sprite;
+}
+const flashEcho = makeEcho(FLASH);
+const glowEcho = makeEcho(GLOW);
+
+function resize() {
+  dpr = devicePixelRatio;
+  size = Math.min(innerWidth, innerHeight);
+  canvas.style.width = canvas.style.height = `${size}px`;
+  canvas.width = canvas.height = size * dpr;
+  cx = cy = size / 2;
+  radius = cx - 44;
+  drawFace();
+  drawGlass();
+}
+
+// ----------------------------------------------------------------- frame ---
+
+function paintHits(now, sweep, turned) {
+  for (const [hex, b] of blips) {
+    if (mod360(sweep - (b.latest || b.shown).bearing) >= turned) continue;
+    if (!b.latest) {
+      blips.delete(hex);
+      if (hex === selected) select(null);
+      continue;
+    }
+    b.shown = b.latest;
+    b.hitAt = now;
+    b.label = placeLabel(b);
+    b.trail.push(b.shown);
+    if (b.trail.length > TRAIL_POINTS) b.trail.shift();
+    if (hex === selected) showDetails(b.shown);
+  }
+}
+
+// Try the spots around the echo, keep the one that covers the fewest other
+// labels and stays on the tube. dx, dy: offset from the echo to the box corner.
+function placeLabel(b) {
+  const lines = [b.shown.callsign, `${b.shown.alt ?? "---"} ${fmt(b.shown.speed)}`];
+  const w = Math.max(lines[0].length, lines[1].length) * CHAR_W;
+  const [x, y] = toScreen(b.shown);
+  const others = [];
+  for (const o of blips.values()) {
+    if (o === b || !o.shown || o.shown.dist > range) continue;
+    const [ox, oy] = toScreen(o.shown);
+    others.push({ left: ox + o.label.dx, top: oy + o.label.dy, w: o.label.w });
+  }
+  let best, bestCost = Infinity;
+  for (const dy of [-13, -30, 4]) {
+    for (const dx of [12, -12 - w]) {
+      const left = x + dx, top = y + dy;
+      const farX = Math.max(Math.abs(left - cx), Math.abs(left + w - cx));
+      const farY = Math.max(Math.abs(top - cy), Math.abs(top + LABEL_H - cy));
+      let cost = Math.hypot(farX, farY) > radius ? 100 : 0;
+      for (const o of others) {
+        if (left < o.left + o.w && o.left < left + w && Math.abs(top - o.top) < LABEL_H) cost++;
+      }
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = { lines, dx, dy, w };
+      }
+    }
+  }
+  return best;
+}
+
+function drawSweep(sweep) {
+  const tail = ctx.createConicGradient(rad(sweep), cx, cy);
+  tail.addColorStop(0, `rgba(${GLOW},0)`);
+  tail.addColorStop(0.65, `rgba(${GLOW},0)`);
+  tail.addColorStop(0.93, `rgba(${GLOW},0.09)`);
+  tail.addColorStop(1, `rgba(${GLOW},0.32)`);
+  ctx.fillStyle = tail;
+  circle(ctx, radius);
+  ctx.fill();
+  ctx.strokeStyle = `rgba(${FLASH},0.75)`;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + radius * Math.cos(rad(sweep)), cy + radius * Math.sin(rad(sweep)));
+  ctx.stroke();
+}
+
+function drawBlip(b, now) {
+  const [x, y] = toScreen(b.shown);
+  const age = now - b.hitAt;
+  const glow = Math.exp(-age / GLOW_MS);
+  const flash = Math.exp(-age / FLASH_MS);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rad(b.shown.bearing) + Math.PI / 2);
+  ctx.globalAlpha = glow;
+  ctx.drawImage(glowEcho, -16, -8, 32, 16);
+  if (flash > 0.01) {
+    ctx.globalAlpha = flash;
+    ctx.drawImage(flashEcho, -20, -10, 40, 20);
+  }
+  ctx.restore();
+
+  ctx.globalAlpha = glow;
+  const { lines, dx, dy } = b.label;
+  ctx.fillText(lines[0], x + dx, y + dy + 7);
+  ctx.fillText(lines[1], x + dx, y + dy + 20);
+}
+
+function drawSelected(b) {
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = ctx.strokeStyle = `rgb(${GLOW})`;
+  b.trail.forEach((p, i) => {
+    if (p.dist > range) return;
+    const [x, y] = toScreen(p);
+    ctx.globalAlpha = 0.25 + 0.6 * i / b.trail.length;
+    ctx.fillRect(x - 1, y - 1, 2, 2);
+  });
+  if (b.shown.dist > range) return;
+  const [x, y] = toScreen(b.shown);
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x - 10, y - 10, 20, 20);
+}
+
+function frame(now) {
+  const turned = (now - lastFrame) / SWEEP_MS * 360;
+  const sweep = mod360(now / SWEEP_MS * 360);
+  lastFrame = now;
+  paintHits(now, sweep, turned);
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.drawImage(face, 0, 0);
+  ctx.scale(dpr, dpr);
+  drawSweep(sweep);
+
+  ctx.font = FONT;
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = `rgb(${GLOW})`;
+  for (const b of blips.values()) {
+    if (b.shown && b.shown.dist <= range) drawBlip(b, now);
+  }
+  if (selected) drawSelected(blips.get(selected));
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.drawImage(glass, 0, 0);
+  requestAnimationFrame(frame);
+}
+
+// --------------------------------------------------------------- readout ---
+
+const fmt = (n, unit = "") => n == null ? "---" : Math.round(n) + unit;
+
+function showStatus() {
+  let inRange = 0;
+  for (const b of blips.values()) if (b.latest && b.latest.dist <= range) inRange++;
+  $("status").textContent = `range ${Math.round(range)} nm, ${inRange} aircraft`;
+}
+
+function showDetails(p) {
+  $("d-callsign").textContent = p.callsign;
+  $("d-type").textContent = p.type ?? "---";
+  $("d-alt").textContent = fmt(p.alt, " ft");
+  $("d-speed").textContent = fmt(p.speed, " kt");
+  $("d-heading").textContent = fmt(p.heading, "°");
+  $("d-vrate").textContent = fmt(p.vrate, " ft/min");
+}
+
+function select(hex) {
+  selected = hex;
+  $("details").hidden = !hex;
+  if (hex) showDetails(blips.get(hex).shown);
+}
+
+// ------------------------------------------------------------------ data ---
+
+function update(planes) {
+  const seen = new Set();
+  for (const p of planes) {
+    seen.add(p.hex);
+    const b = blips.get(p.hex);
+    if (b) b.latest = p;
+    else blips.set(p.hex, { latest: p, shown: null, hitAt: 0, trail: [], label: null });
+  }
+  // a plane that left stays on the tube until the beam comes round again
+  for (const [hex, b] of blips) {
+    if (seen.has(hex)) continue;
+    if (b.shown) b.latest = null;
+    else blips.delete(hex);
+  }
+}
+
+async function poll() {
+  let ok = false;
+  try {
+    const data = await (await fetch("/planes")).json();
+    ok = data.ok;
+    if (ok) update(data.planes);
+  } catch (e) {
+    console.error(e);   // our own server is gone, same thing to the viewer
+  }
+  $("nosignal").hidden = ok;
+  showStatus();
+  setTimeout(poll, POLL_MS);
+}
+
+// ----------------------------------------------------------------- input ---
+
+addEventListener("resize", resize);
+
+addEventListener("wheel", (e) => {
+  e.preventDefault();
+  range = Math.min(MAX_RANGE, Math.max(MIN_RANGE, range * Math.exp(e.deltaY * 0.001)));
+  drawFace();
+  showStatus();
+}, { passive: false });
+
+addEventListener("click", (e) => {
+  const box = canvas.getBoundingClientRect();
+  let best = null, bestDist = PICK_PX;
+  for (const [hex, b] of blips) {
+    if (!b.shown || b.shown.dist > range) continue;
+    const [x, y] = toScreen(b.shown);
+    const d = Math.hypot(x - (e.clientX - box.left), y - (e.clientY - box.top));
+    if (d < bestDist) { best = hex; bestDist = d; }
+  }
+  select(best);
+});
+
+resize();
+poll();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
